@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"os/exec"
+	"strings"
 	"sync"
 
 	"github.com/chameleon82/ssh-docker-bridge/internal/auth"
@@ -104,18 +105,22 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn, cfg *gossh.Server
 		sshConn.Permissions.Extensions = map[string]string{"container_name": containerName}
 	}
 	s.log.InfoContext(ctx, "ssh handshake completed", "ssh_user", sshConn.User(), "remote_addr", conn.RemoteAddr().String(), "container_name", sshConn.Permissions.Extensions["container_name"])
-	go discardRequests(reqs)
+	go s.handleConnRequests(ctx, sshConn, reqs)
 	for newChannel := range chans {
-		if newChannel.ChannelType() != "session" {
-			_ = newChannel.Reject(gossh.UnknownChannelType, "only session channels are supported")
-			continue
+		switch newChannel.ChannelType() {
+		case "session":
+			channel, requests, err := newChannel.Accept()
+			if err != nil {
+				s.log.WarnContext(ctx, "accept ssh channel failed", "error", err)
+				continue
+			}
+			go s.handleSession(ctx, sshConn, channel, requests)
+		case "direct-tcpip":
+			go s.handleDirectTCPIP(ctx, sshConn, newChannel)
+		default:
+			s.log.WarnContext(ctx, "ssh channel type rejected", "ssh_user", sshConn.User(), "container_name", sshConn.Permissions.Extensions["container_name"], "channel_type", newChannel.ChannelType())
+			_ = newChannel.Reject(gossh.UnknownChannelType, "only session and direct-tcpip channels are supported")
 		}
-		channel, requests, err := newChannel.Accept()
-		if err != nil {
-			s.log.WarnContext(ctx, "accept ssh channel failed", "error", err)
-			continue
-		}
-		go s.handleSession(ctx, sshConn, channel, requests)
 	}
 }
 
@@ -170,11 +175,20 @@ func (s *Server) handleSession(ctx context.Context, sshConn *gossh.ServerConn, c
 			s.runShell(ctx, channel, requests, containerName, spec.ptyRequested)
 			return
 		case "exec":
-			if req.WantReply {
-				_ = req.Reply(false, nil)
+			command, ok := decodeExecRequest(req.Payload)
+			if !ok || len(command) == 0 {
+				if req.WantReply {
+					_ = req.Reply(false, nil)
+				}
+				_, _ = io.WriteString(channel, "exec request is empty or invalid\n")
+				closeSessionChannel(ctx, s.log, channel, containerName, 1)
+				return
 			}
-			_, _ = io.WriteString(channel, "exec requests are not supported yet; open a shell session instead\n")
-			_ = sendExitStatus(channel, 1)
+			if req.WantReply {
+				_ = req.Reply(true, nil)
+			}
+			s.log.InfoContext(ctx, "ssh exec requested", "ssh_user", sshConn.User(), "container_name", containerName, "command", command)
+			s.runExec(ctx, channel, requests, containerName, spec.ptyRequested, command)
 			return
 		default:
 			if req.WantReply {
@@ -186,13 +200,21 @@ func (s *Server) handleSession(ctx context.Context, sshConn *gossh.ServerConn, c
 }
 
 func (s *Server) runShell(ctx context.Context, channel gossh.Channel, requests <-chan *gossh.Request, containerName string, ptyRequested bool) {
-	cmd, ptmx, err := s.runner.StartShell(ctx, containerName, ptyRequested)
+	s.runCommand(ctx, channel, requests, containerName, ptyRequested, nil, "shell")
+}
+
+func (s *Server) runExec(ctx context.Context, channel gossh.Channel, requests <-chan *gossh.Request, containerName string, ptyRequested bool, command []string) {
+	s.runCommand(ctx, channel, requests, containerName, ptyRequested, command, "exec")
+}
+
+func (s *Server) runCommand(ctx context.Context, channel gossh.Channel, requests <-chan *gossh.Request, containerName string, ptyRequested bool, command []string, requestType string) {
+	cmd, ptmx, err := s.runner.StartCommand(ctx, containerName, ptyRequested, command)
 	if err != nil {
-		_, _ = io.WriteString(channel, fmt.Sprintf("failed to start docker shell: %v\n", err))
+		_, _ = io.WriteString(channel, fmt.Sprintf("failed to start docker %s: %v\n", requestType, err))
 		closeSessionChannel(ctx, s.log, channel, containerName, 1)
 		return
 	}
-	s.log.InfoContext(ctx, "docker shell command prepared", "container_name", containerName, "pty", ptyRequested, "path", cmd.Path, "args", fmt.Sprintf("%q", cmd.Args))
+	s.log.InfoContext(ctx, "docker command prepared", "container_name", containerName, "pty", ptyRequested, "request_type", requestType, "path", cmd.Path, "args", fmt.Sprintf("%q", cmd.Args))
 
 	go handleSessionRequests(requests, channel)
 
@@ -203,7 +225,7 @@ func (s *Server) runShell(ctx context.Context, channel gossh.Channel, requests <
 			closeSessionChannel(ctx, s.log, channel, containerName, 1)
 			return
 		}
-		s.log.InfoContext(ctx, "docker shell started", "container_name", containerName, "pty", ptyRequested, "pid", cmd.Process.Pid, "stdio_mode", "pty")
+		s.log.InfoContext(ctx, "docker command started", "container_name", containerName, "pty", ptyRequested, "request_type", requestType, "pid", cmd.Process.Pid, "stdio_mode", "pty")
 
 		go func() {
 			_, _ = io.Copy(ptmx, channel)
@@ -216,9 +238,9 @@ func (s *Server) runShell(ctx context.Context, channel gossh.Channel, requests <
 		waitErr := cmd.Wait()
 		exitCode := exitCode(waitErr)
 		if waitErr != nil {
-			s.log.WarnContext(ctx, "docker shell exited with error", "container_name", containerName, "exit_code", exitCode, "error", waitErr)
+			s.log.WarnContext(ctx, "docker command exited with error", "container_name", containerName, "request_type", requestType, "exit_code", exitCode, "error", waitErr)
 		} else {
-			s.log.InfoContext(ctx, "docker shell exited", "container_name", containerName, "exit_code", exitCode)
+			s.log.InfoContext(ctx, "docker command exited", "container_name", containerName, "request_type", requestType, "exit_code", exitCode)
 		}
 
 		closeSessionChannel(ctx, s.log, channel, containerName, exitCode)
@@ -248,7 +270,7 @@ func (s *Server) runShell(ctx context.Context, channel gossh.Channel, requests <
 		closeSessionChannel(ctx, s.log, channel, containerName, 1)
 		return
 	}
-	s.log.InfoContext(ctx, "docker shell started", "container_name", containerName, "pty", ptyRequested, "pid", cmd.Process.Pid, "stdio_mode", "pipes")
+	s.log.InfoContext(ctx, "docker command started", "container_name", containerName, "pty", ptyRequested, "request_type", requestType, "pid", cmd.Process.Pid, "stdio_mode", "pipes")
 
 	var streamWg sync.WaitGroup
 	streamWg.Add(3)
@@ -265,9 +287,9 @@ func (s *Server) runShell(ctx context.Context, channel gossh.Channel, requests <
 
 	exitCode := exitCode(waitErr)
 	if waitErr != nil {
-		s.log.WarnContext(ctx, "docker shell exited with error", "container_name", containerName, "exit_code", exitCode, "error", waitErr)
+		s.log.WarnContext(ctx, "docker command exited with error", "container_name", containerName, "request_type", requestType, "exit_code", exitCode, "error", waitErr)
 	} else {
-		s.log.InfoContext(ctx, "docker shell exited", "container_name", containerName, "exit_code", exitCode)
+		s.log.InfoContext(ctx, "docker command exited", "container_name", containerName, "request_type", requestType, "exit_code", exitCode)
 	}
 	closeSessionChannel(ctx, s.log, channel, containerName, exitCode)
 }
@@ -292,6 +314,17 @@ type ptyRequest struct {
 	EncodedTerminal string `ssh:"rest"`
 }
 
+type execRequest struct {
+	Command string
+}
+
+type directTCPIPChannelData struct {
+	DestAddr   string
+	DestPort   uint32
+	OriginAddr string
+	OriginPort uint32
+}
+
 func decodePTYRequest(payload []byte) (ptyRequest, bool) {
 	if len(payload) == 0 {
 		return ptyRequest{}, false
@@ -301,6 +334,76 @@ func decodePTYRequest(payload []byte) (ptyRequest, bool) {
 		return ptyRequest{}, false
 	}
 	return req, true
+}
+
+func decodeExecRequest(payload []byte) ([]string, bool) {
+	if len(payload) == 0 {
+		return nil, false
+	}
+	var req execRequest
+	if err := gossh.Unmarshal(payload, &req); err != nil {
+		return nil, false
+	}
+	command := strings.TrimSpace(req.Command)
+	if command == "" {
+		return nil, false
+	}
+	return []string{"sh", "-lc", command}, true
+}
+
+func (s *Server) handleDirectTCPIP(ctx context.Context, sshConn *gossh.ServerConn, newChannel gossh.NewChannel) {
+	containerName := sshConn.Permissions.Extensions["container_name"]
+	var req directTCPIPChannelData
+	if err := gossh.Unmarshal(newChannel.ExtraData(), &req); err != nil {
+		s.log.WarnContext(ctx, "ssh direct-tcpip payload invalid", "ssh_user", sshConn.User(), "container_name", containerName, "error", err)
+		_ = newChannel.Reject(gossh.ConnectionFailed, "invalid direct-tcpip payload")
+		return
+	}
+	if strings.TrimSpace(req.DestAddr) == "" || req.DestPort == 0 {
+		s.log.WarnContext(ctx, "ssh direct-tcpip destination invalid", "ssh_user", sshConn.User(), "container_name", containerName, "dest_addr", req.DestAddr, "dest_port", req.DestPort)
+		_ = newChannel.Reject(gossh.ConnectionFailed, "invalid direct-tcpip destination")
+		return
+	}
+
+	targetAddress := net.JoinHostPort(req.DestAddr, fmt.Sprintf("%d", req.DestPort))
+	s.log.InfoContext(ctx, "ssh direct-tcpip requested", "ssh_user", sshConn.User(), "container_name", containerName, "target", targetAddress, "origin_addr", req.OriginAddr, "origin_port", req.OriginPort)
+
+	upstream, err := s.runner.StartDial(ctx, containerName, req.DestAddr, req.DestPort)
+	if err != nil {
+		s.log.WarnContext(ctx, "ssh direct-tcpip dial failed", "ssh_user", sshConn.User(), "container_name", containerName, "target", targetAddress, "error", err)
+		_ = newChannel.Reject(gossh.ConnectionFailed, err.Error())
+		return
+	}
+
+	channel, requests, err := newChannel.Accept()
+	if err != nil {
+		_ = upstream.Close()
+		s.log.WarnContext(ctx, "ssh direct-tcpip accept failed", "ssh_user", sshConn.User(), "container_name", containerName, "target", targetAddress, "error", err)
+		return
+	}
+	go discardRequests(requests)
+
+	var copyWg sync.WaitGroup
+	copyWg.Add(2)
+	go func() {
+		defer copyWg.Done()
+		_, _ = io.Copy(upstream, channel)
+		if closer, ok := upstream.(interface{ CloseWrite() error }); ok {
+			_ = closer.CloseWrite()
+		}
+	}()
+	go func() {
+		defer copyWg.Done()
+		_, _ = io.Copy(channel, upstream)
+		if closer, ok := channel.(interface{ CloseWrite() error }); ok {
+			_ = closer.CloseWrite()
+		}
+	}()
+	go func() {
+		copyWg.Wait()
+		_ = upstream.Close()
+		_ = channel.Close()
+	}()
 }
 
 func handleSessionRequests(requests <-chan *gossh.Request, channel gossh.Channel) {
@@ -314,6 +417,24 @@ func handleSessionRequests(requests <-chan *gossh.Request, channel gossh.Channel
 			if req.WantReply {
 				_ = req.Reply(false, nil)
 			}
+		default:
+			if req.WantReply {
+				_ = req.Reply(false, nil)
+			}
+		}
+	}
+}
+
+func (s *Server) handleConnRequests(ctx context.Context, sshConn *gossh.ServerConn, reqs <-chan *gossh.Request) {
+	containerName := sshConn.Permissions.Extensions["container_name"]
+	for req := range reqs {
+		s.log.InfoContext(ctx, "ssh connection request observed", "ssh_user", sshConn.User(), "container_name", containerName, "request_type", req.Type, "want_reply", req.WantReply)
+		switch req.Type {
+		case "tcpip-forward", "cancel-tcpip-forward":
+			if req.WantReply {
+				_ = req.Reply(false, nil)
+			}
+			s.log.WarnContext(ctx, "ssh global forwarding request rejected", "ssh_user", sshConn.User(), "container_name", containerName, "request_type", req.Type)
 		default:
 			if req.WantReply {
 				_ = req.Reply(false, nil)

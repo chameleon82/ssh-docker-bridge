@@ -31,10 +31,14 @@ ssh -p 2222 my-container@localhost
 - Client authentication is bypassed by default for local development.
 - The username becomes the target Docker container name.
 - `shell` sessions are supported.
-- `exec` requests are not implemented yet.
-- PTY resize and advanced forwarding are not implemented yet.
+- `exec` requests are supported.
+- Local `direct-tcpip` channels are supported for SSH local port forwarding.
+- Remote forwarding and advanced SSH forwarding modes are not implemented yet.
 - Authorization is bypassed by default.
-- If `SSH_HOST_PRIVATE_KEY_FILE` is not set, the server generates an ephemeral in-memory host key on startup.
+- If `SSH_HOST_PRIVATE_KEY_FILE` is not set, the server creates and reuses a development host key under your system
+  temporary directory.
+- The server also writes a matching public key file so you can add it to `~/.ssh/known_hosts` once and avoid the host
+  authenticity prompt on later connections.
 
 ## Environment variables
 
@@ -44,25 +48,36 @@ Optional environment variables:
 - `DOCKER_BINARY` default: `docker`
 - `CONTAINER_SHELL` default: `/bin/sh`
 - `SSH_DOCKER_LIBRARY_LOG_COMMANDS` default: `false`
-- `SSH_HOST_PRIVATE_KEY_FILE` optional; if unset, an ephemeral host key is generated automatically
+- `SSH_HOST_PRIVATE_KEY_FILE` optional; defaults to a reusable development key path in your temp directory
+- `SSH_HOST_PUBLIC_KEY_FILE` optional; defaults to `<private-key-path>.pub`
+- `SSH_PRINT_HOST_PUBLIC_KEY_HINT` default: `true`; prints the exact command to append the host key to
+  `~/.ssh/known_hosts`
 
 ## Run locally
 
 Run these exact commands from the repository root:
 
 ```bash
-go run ./components/ssh-docker-library/cmd/server
+go run ./cmd/server
 ```
 
-## Run locally with a persistent host key
+## Trust the local SSH host key once
 
-If you want a stable SSH host fingerprint between restarts, run these exact commands from the repository root:
+Start the server once, then copy the printed `add_host_command` value from the server logs and run it in your terminal.
+
+Or run these exact commands manually:
 
 ```bash
-mkdir -p .tmp/ssh-docker-bridge
-ssh-keygen -t ed25519 -f .tmp/ssh-docker-bridge/host_ed25519 -N ''
-export SSH_HOST_PRIVATE_KEY_FILE=$PWD/.tmp/ssh-docker-bridge/host_ed25519
-go run ./components/ssh-docker-library/cmd/server
+mkdir -p ~/.ssh
+touch ~/.ssh/known_hosts
+ssh-keygen -R '[localhost]:2222'
+cat "${TMPDIR:-/tmp}/ssh-docker-bridge-host_ed25519.pub" >> ~/.ssh/known_hosts
+```
+
+After that, connect without the authenticity prompt:
+
+```bash
+ssh -p 2222 my-container@localhost
 ```
 
 ## Connect to a local container
