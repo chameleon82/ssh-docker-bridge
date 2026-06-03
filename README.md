@@ -1,104 +1,173 @@
-# SSH Docker Library
+# ssh-docker-bridge
 
-`ssh-docker-library` is a new standalone Go component that extracts the simple SSH-to-Docker execution path from
-`ssh-gateway` without changing the existing `ssh-gateway` service.
+SSH bridge into Docker containers with PTY shell support, exec request support, and SSH local port forwarding into the container.
 
-This first version is intentionally small:
+## Which binary should I use?
 
-1. listen for SSH on `:2222` by default,
-2. interpret the SSH username as the Docker container name,
-3. authorize through a pluggable interface,
-4. default to allow-all authorization,
-5. run `docker exec` into the target container,
-6. open a simple interactive shell inside the container.
+Use the binary that matches the operating system and CPU architecture of the machine where you will run the bridge.
 
-## Current SSH contract
+### Check your machine architecture
 
-Use this format:
-
-```text
-ssh -p 2222 <containerName>@localhost
-```
-
-Example:
+Run these exact commands on the target machine:
 
 ```bash
-ssh -p 2222 my-container@localhost
+uname -a
+uname -m
+arch
 ```
 
-## Current behavior
+### Architecture mapping
 
-- Client authentication is bypassed by default for local development.
-- The username becomes the target Docker container name.
-- `shell` sessions are supported.
-- `exec` requests are supported.
-- Local `direct-tcpip` channels are supported for SSH local port forwarding.
-- Remote forwarding and advanced SSH forwarding modes are not implemented yet.
-- Authorization is bypassed by default.
-- If `SSH_HOST_PRIVATE_KEY_FILE` is not set, the server creates and reuses a development host key under your system
-  temporary directory.
-- The server also writes a matching public key file so you can add it to `~/.ssh/known_hosts` once and avoid the host
-  authenticity prompt on later connections.
+- `x86_64` or `amd64` -> use `linux/amd64`
+- `aarch64` or `arm64` -> use `linux/arm64`
 
-## Environment variables
+Examples:
+- If `uname -m` prints `x86_64`, use `ssh-docker-bridge-linux-amd64`
+- If `uname -m` prints `aarch64`, use `ssh-docker-bridge-linux-arm64`
 
-Optional environment variables:
+### Verify a built binary before running it
 
-- `BIND_ADDRESS` default: `:2222`
-- `DOCKER_BINARY` default: `docker`
-- `CONTAINER_SHELL` default: `/bin/sh`
-- `SSH_DOCKER_LIBRARY_LOG_COMMANDS` default: `false`
-- `SSH_HOST_PRIVATE_KEY_FILE` optional; defaults to a reusable development key path in your temp directory
-- `SSH_HOST_PUBLIC_KEY_FILE` optional; defaults to `<private-key-path>.pub`
-- `SSH_PRINT_HOST_PUBLIC_KEY_HINT` default: `true`; prints the exact command to append the host key to
-  `~/.ssh/known_hosts`
-
-## Run locally
-
-Run these exact commands from the repository root:
+Run this exact command:
 
 ```bash
-go run ./cmd/server
+file <binary-name>
 ```
 
-## Trust the local SSH host key once
+Expected output examples:
+- amd64 binary: `ELF 64-bit LSB executable, x86-64`
+- arm64 binary: `ELF 64-bit LSB executable, ARM aarch64`
 
-Start the server once, then copy the printed `add_host_command` value from the server logs and run it in your terminal.
-
-Or run these exact commands manually:
+If you run the wrong binary for the machine architecture, you will see an error like:
 
 ```bash
-mkdir -p ~/.ssh
-touch ~/.ssh/known_hosts
-ssh-keygen -R '[localhost]:2222'
-cat "${TMPDIR:-/tmp}/ssh-docker-bridge-host_ed25519.pub" >> ~/.ssh/known_hosts
+cannot execute binary file: Exec format error
 ```
 
-After that, connect without the authenticity prompt:
+## Build relay helper binaries
+
+The bridge embeds Linux relay helper binaries used for `direct-tcpip` port forwarding. Build the helper for the Linux architecture you need before building the main server.
+
+### Build linux/amd64 relay helper in Docker
 
 ```bash
-ssh -p 2222 my-container@localhost
+docker run --rm \
+  -v "$PWD":/src \
+  -w /src \
+  golang:1.26 \
+  /bin/sh -lc 'CGO_ENABLED=0 GOOS=linux GOARCH=amd64 /usr/local/go/bin/go build -trimpath -ldflags "-s -w" -o internal/dockerexec/relay_linux_amd64 ./cmd/relayhelper'
 ```
 
-## Connect to a local container
-
-Replace `my-container` with your running Docker container name:
+### Build linux/arm64 relay helper in Docker
 
 ```bash
-ssh -p 2222 my-container@localhost
+docker run --rm \
+  -v "$PWD":/src \
+  -w /src \
+  golang:1.26 \
+  /bin/sh -lc 'CGO_ENABLED=0 GOOS=linux GOARCH=arm64 /usr/local/go/bin/go build -trimpath -ldflags "-s -w" -o internal/dockerexec/relay_linux_arm64 ./cmd/relayhelper'
 ```
 
-If you want verbose client-side SSH logs, run:
+## Build main server
+
+### Build main server locally for your current machine
 
 ```bash
-ssh -vvv -p 2222 my-container@localhost
+go build -o ssh-docker-bridge ./cmd/server
 ```
 
-## Verify the component
-
-Run these exact commands from the repository root:
+### Build main server for linux/amd64 in Docker
 
 ```bash
-go test ./...
-go run ./cmd/server
+mkdir -p dist
+
+docker run --rm \
+  -v "$PWD":/src \
+  -w /src \
+  golang:1.26 \
+  /bin/sh -lc 'CGO_ENABLED=0 GOOS=linux GOARCH=amd64 /usr/local/go/bin/go build -trimpath -ldflags "-s -w" -o dist/ssh-docker-bridge-linux-amd64 ./cmd/server'
 ```
+
+### Build main server for linux/arm64 in Docker
+
+```bash
+mkdir -p dist
+
+docker run --rm \
+  -v "$PWD":/src \
+  -w /src \
+  golang:1.26 \
+  /bin/sh -lc 'CGO_ENABLED=0 GOOS=linux GOARCH=arm64 /usr/local/go/bin/go build -trimpath -ldflags "-s -w" -o dist/ssh-docker-bridge-linux-arm64 ./cmd/server'
+```
+
+## Recommended full build commands
+
+### For linux/amd64
+
+```bash
+mkdir -p dist
+
+docker run --rm \
+  -v "$PWD":/src \
+  -w /src \
+  golang:1.26 \
+  /bin/sh -lc 'CGO_ENABLED=0 GOOS=linux GOARCH=amd64 /usr/local/go/bin/go build -trimpath -ldflags "-s -w" -o internal/dockerexec/relay_linux_amd64 ./cmd/relayhelper'
+
+docker run --rm \
+  -v "$PWD":/src \
+  -w /src \
+  golang:1.26 \
+  /bin/sh -lc 'CGO_ENABLED=0 GOOS=linux GOARCH=amd64 /usr/local/go/bin/go build -trimpath -ldflags "-s -w" -o dist/ssh-docker-bridge-linux-amd64 ./cmd/server'
+```
+
+### For linux/arm64
+
+```bash
+mkdir -p dist
+
+docker run --rm \
+  -v "$PWD":/src \
+  -w /src \
+  golang:1.26 \
+  /bin/sh -lc 'CGO_ENABLED=0 GOOS=linux GOARCH=arm64 /usr/local/go/bin/go build -trimpath -ldflags "-s -w" -o internal/dockerexec/relay_linux_arm64 ./cmd/relayhelper'
+
+docker run --rm \
+  -v "$PWD":/src \
+  -w /src \
+  golang:1.26 \
+  /bin/sh -lc 'CGO_ENABLED=0 GOOS=linux GOARCH=arm64 /usr/local/go/bin/go build -trimpath -ldflags "-s -w" -o dist/ssh-docker-bridge-linux-arm64 ./cmd/server'
+```
+
+## Verify build outputs
+
+Run these exact commands:
+
+```bash
+file internal/dockerexec/relay_linux_amd64 || true
+file internal/dockerexec/relay_linux_arm64 || true
+file dist/ssh-docker-bridge-linux-amd64 || true
+file dist/ssh-docker-bridge-linux-arm64 || true
+```
+
+## Run
+
+### Run local build on your current machine
+
+```bash
+./ssh-docker-bridge
+```
+
+### Run linux/amd64 build on an amd64 Linux machine
+
+```bash
+./dist/ssh-docker-bridge-linux-amd64
+```
+
+### Run linux/arm64 build on an arm64 Linux machine
+
+```bash
+./dist/ssh-docker-bridge-linux-arm64
+```
+
+## Trust local host key once
+
+When the server starts, it logs an `add_host_command`. Run that exact command once so SSH clients and IDEs trust the local bridge host key.

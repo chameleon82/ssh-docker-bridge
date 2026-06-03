@@ -390,6 +390,8 @@ func (s *Server) handleDirectTCPIP(ctx context.Context, sshConn *gossh.ServerCon
 		_, _ = io.Copy(upstream, channel)
 		if closer, ok := upstream.(interface{ CloseWrite() error }); ok {
 			_ = closer.CloseWrite()
+		} else {
+			_ = upstream.Close()
 		}
 	}()
 	go func() {

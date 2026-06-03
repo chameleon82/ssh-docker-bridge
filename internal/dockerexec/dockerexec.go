@@ -3,14 +3,22 @@ package dockerexec
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	_ "embed"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"strings"
+	"time"
 
 	"github.com/creack/pty"
 )
+
+//go:embed relay_linux_amd64
+var relayLinuxAMD64 []byte
 
 type Executor interface {
 	CommandContext(context.Context, string, ...string) *exec.Cmd
@@ -23,10 +31,11 @@ func (DefaultExecutor) CommandContext(ctx context.Context, name string, args ...
 }
 
 type Runner struct {
-	DockerBinary string
-	ShellCommand string
-	Executor     Executor
-	LogCommand   func(string, []string)
+	DockerBinary   string
+	ShellCommand   string
+	Executor       Executor
+	LogCommand     func(string, []string)
+	CurrentBinPath string
 }
 
 func (r Runner) StartShell(ctx context.Context, containerName string, hasPTY bool) (*exec.Cmd, *os.File, error) {
@@ -88,61 +97,18 @@ func (r Runner) StartDial(ctx context.Context, containerName, host string, port 
 	if host == "" {
 		return nil, fmt.Errorf("host is empty")
 	}
-	dockerBinary := strings.TrimSpace(r.DockerBinary)
-	if dockerBinary == "" {
-		dockerBinary = "docker"
+	helperBytes, err := embeddedRelayBinary()
+	if err != nil {
+		return nil, err
 	}
-	pythonCode := `import os, select, socket, sys, time
-host = sys.argv[1]
-port = int(sys.argv[2])
-last_err = None
-sock = None
-for _ in range(150):
-    try:
-        sock = socket.create_connection((host, port), timeout=1.0)
-        sock.settimeout(None)
-        break
-    except OSError as exc:
-        last_err = exc
-        time.sleep(0.2)
-if sock is None:
-    print(f"relay connect failed to {host}:{port}: {last_err}", file=sys.stderr)
-    sys.exit(1)
-
-stdin_fd = sys.stdin.fileno()
-sock_fd = sock.fileno()
-stdin_open = True
-while True:
-    read_list = [sock_fd]
-    if stdin_open:
-        read_list.append(stdin_fd)
-    readable, _, _ = select.select(read_list, [], [])
-    if stdin_fd in readable:
-        data = os.read(stdin_fd, 65536)
-        if not data:
-            stdin_open = False
-            try:
-                sock.shutdown(socket.SHUT_WR)
-            except OSError:
-                pass
-        else:
-            sock.sendall(data)
-    if sock_fd in readable:
-        data = sock.recv(65536)
-        if not data:
-            break
-        sys.stdout.buffer.write(data)
-        sys.stdout.buffer.flush()`
-	relayCmd := fmt.Sprintf("py=$(command -v python3 || command -v python); if [ -z \"$py\" ]; then echo 'python interpreter not found' >&2; exit 127; fi; exec \"$py\" -u -c %s %s %d", shellQuoteForRemote(pythonCode), shellQuoteForRemote(host), port)
-	args := []string{"exec", "-i", containerName, "/bin/sh", "-lc", relayCmd}
-	executor := r.Executor
-	if executor == nil {
-		executor = DefaultExecutor{}
+	helperPath := relayBinaryPath(helperBytes)
+	if err := r.ensureRelayBinary(ctx, containerName, helperPath, helperBytes); err != nil {
+		return nil, err
 	}
-	if r.LogCommand != nil {
-		r.LogCommand(dockerBinary, args)
+	cmd, err := r.newDockerPipeCommand(ctx, containerName, false, []string{"/bin/sh", "-lc", fmt.Sprintf("exec %s --host %s --port %d", shellQuoteForRemote(helperPath), shellQuoteForRemote(host), port)})
+	if err != nil {
+		return nil, err
 	}
-	cmd := executor.CommandContext(ctx, dockerBinary, args...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("docker relay stdin pipe: %w", err)
@@ -155,14 +121,93 @@ while True:
 	if err != nil {
 		return nil, fmt.Errorf("docker relay stderr pipe: %w", err)
 	}
-	stderrBuf := &bytes.Buffer{}
-	go func() {
-		_, _ = io.Copy(stderrBuf, stderr)
-	}()
+	stderrBuf := &strings.Builder{}
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start docker relay: %w", err)
 	}
-	return &processReadWriteCloser{stdin: stdin, stdout: stdout, cmd: cmd, stderr: stderrBuf}, nil
+	go func() {
+		_, _ = io.Copy(stderrBuf, stderr)
+	}()
+	probeErr := make(chan error, 1)
+	go func() {
+		probeErr <- cmd.Wait()
+	}()
+	select {
+	case waitErr := <-probeErr:
+		stderrText := strings.TrimSpace(stderrBuf.String())
+		if stderrText != "" {
+			return nil, fmt.Errorf("docker relay exited early: %w: %s", waitErr, stderrText)
+		}
+		if waitErr != nil {
+			return nil, fmt.Errorf("docker relay exited early: %w", waitErr)
+		}
+		return nil, fmt.Errorf("docker relay exited early without error")
+	case <-time.After(150 * time.Millisecond):
+	}
+	return &processReadWriteCloser{stdin: stdin, stdout: stdout, cmd: cmd, waitCh: probeErr, stderr: stderrBuf}, nil
+}
+
+func embeddedRelayBinary() ([]byte, error) {
+	if len(relayLinuxAMD64) == 0 || bytes.Equal(relayLinuxAMD64, []byte("placeholder-relay-helper")) {
+		return nil, fmt.Errorf("embedded linux relay helper is missing")
+	}
+	return bytes.Clone(relayLinuxAMD64), nil
+}
+
+func (r Runner) ensureRelayBinary(ctx context.Context, containerName, helperPath string, helperBytes []byte) error {
+	checksum := sha256.Sum256(helperBytes)
+	checksumHex := hex.EncodeToString(checksum[:])
+	checkCmd := fmt.Sprintf("if [ -x %s ] && command -v sha256sum >/dev/null 2>&1 && [ \"$(sha256sum %s | awk '{print $1}')\" = %s ]; then exit 0; fi; exit 1", shellQuoteForRemote(helperPath), shellQuoteForRemote(helperPath), shellQuoteForRemote(checksumHex))
+	check, err := r.newDockerPipeCommand(ctx, containerName, false, []string{"/bin/sh", "-lc", checkCmd})
+	if err == nil && check.Run() == nil {
+		return nil
+	}
+	copyCmd, err := r.newDockerPipeCommand(ctx, containerName, false, []string{"/bin/sh", "-lc", fmt.Sprintf("tmp=%s.part; cat > \"$tmp\" && chmod 0755 \"$tmp\" && mv \"$tmp\" %s", shellQuoteForRemote(helperPath), shellQuoteForRemote(helperPath))})
+	if err != nil {
+		return err
+	}
+	stdin, err := copyCmd.StdinPipe()
+	if err != nil {
+		return fmt.Errorf("docker relay staging stdin pipe: %w", err)
+	}
+	copyCmd.Stdout = io.Discard
+	copyCmd.Stderr = io.Discard
+	if err := copyCmd.Start(); err != nil {
+		return fmt.Errorf("start docker relay staging: %w", err)
+	}
+	if _, err := stdin.Write(helperBytes); err != nil {
+		_ = stdin.Close()
+		_ = copyCmd.Wait()
+		return fmt.Errorf("write docker relay binary: %w", err)
+	}
+	if err := stdin.Close(); err != nil {
+		_ = copyCmd.Wait()
+		return fmt.Errorf("close docker relay binary stdin: %w", err)
+	}
+	if err := copyCmd.Wait(); err != nil {
+		return fmt.Errorf("stage docker relay binary: %w", err)
+	}
+	return nil
+}
+
+func (r Runner) currentBinaryPath() (string, error) {
+	if strings.TrimSpace(r.CurrentBinPath) != "" {
+		return r.CurrentBinPath, nil
+	}
+	return "", fmt.Errorf("current binary path is not used for embedded relay helper")
+}
+
+func (r Runner) newDockerPipeCommand(ctx context.Context, containerName string, hasPTY bool, command []string) (*exec.Cmd, error) {
+	cmd, _, err := r.StartCommand(ctx, containerName, hasPTY, command)
+	if err != nil {
+		return nil, err
+	}
+	return cmd, nil
+}
+
+func relayBinaryPath(helperBytes []byte) string {
+	sum := sha256.Sum256(helperBytes)
+	return path.Join("/tmp", "ssh-docker-bridge-relay-"+hex.EncodeToString(sum[:8]))
 }
 
 func shellStartupCommand(shellCommand string) string {
@@ -181,7 +226,8 @@ type processReadWriteCloser struct {
 	stdin  io.WriteCloser
 	stdout io.ReadCloser
 	cmd    *exec.Cmd
-	stderr *bytes.Buffer
+	waitCh <-chan error
+	stderr *strings.Builder
 }
 
 func (p *processReadWriteCloser) Read(b []byte) (int, error) {
@@ -192,18 +238,36 @@ func (p *processReadWriteCloser) Write(b []byte) (int, error) {
 	return p.stdin.Write(b)
 }
 
+func (p *processReadWriteCloser) CloseWrite() error {
+	if p.stdin == nil {
+		return nil
+	}
+	err := p.stdin.Close()
+	p.stdin = nil
+	return err
+}
+
 func (p *processReadWriteCloser) Close() error {
-	closeErr := p.stdin.Close()
-	waitErr := p.cmd.Wait()
+	closeErr := p.CloseWrite()
+	if p.stdout != nil {
+		_ = p.stdout.Close()
+		p.stdout = nil
+	}
+	var waitErr error
+	if p.waitCh != nil {
+		waitErr = <-p.waitCh
+	} else {
+		waitErr = p.cmd.Wait()
+	}
 	if waitErr != nil {
 		stderrText := strings.TrimSpace(p.stderr.String())
 		if stderrText != "" {
-			return fmt.Errorf("docker relay wait: %w: %s", waitErr, stderrText)
+			return fmt.Errorf("close docker relay: %w: %s", waitErr, stderrText)
 		}
-		return fmt.Errorf("docker relay wait: %w", waitErr)
+		return fmt.Errorf("close docker relay: %w", waitErr)
 	}
 	if closeErr != nil {
-		return fmt.Errorf("docker relay stdin close: %w", closeErr)
+		return closeErr
 	}
 	return nil
 }

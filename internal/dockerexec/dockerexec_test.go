@@ -79,7 +79,7 @@ func TestRunnerStartCommandWithExecRequest(t *testing.T) {
 	assertArgs(t, fx.gotArgs, want)
 }
 
-func TestRunnerStartDialBuildsDockerRelayCommand(t *testing.T) {
+func TestRunnerStartDialBuildsEmbeddedRelayCommand(t *testing.T) {
 	fx := &fakeExecutor{}
 	runner := Runner{DockerBinary: "docker", Executor: fx}
 	rwc, err := runner.StartDial(t.Context(), "demo", "127.0.0.1", 33001)
@@ -93,33 +93,19 @@ func TestRunnerStartDialBuildsDockerRelayCommand(t *testing.T) {
 	if fx.gotName != "docker" {
 		t.Fatalf("got docker binary %q, want docker", fx.gotName)
 	}
-	if len(fx.gotArgs) < 6 {
+	if len(fx.gotArgs) < 5 {
 		t.Fatalf("got args %v, want docker exec relay command", fx.gotArgs)
 	}
-	if fx.gotArgs[0] != "exec" || fx.gotArgs[1] != "-i" || fx.gotArgs[2] != "demo" || fx.gotArgs[3] != "/bin/sh" || fx.gotArgs[4] != "-lc" {
-		t.Fatalf("got args %v, want docker exec -i demo /bin/sh -lc ...", fx.gotArgs)
+	joined := strings.Join(fx.gotArgs, " ")
+	if !strings.Contains(joined, "exec /tmp/ssh-docker-bridge-relay-") {
+		t.Fatalf("relay command %q does not invoke embedded relay binary", joined)
 	}
-	relayCmd := fx.gotArgs[5]
-	if !strings.Contains(relayCmd, "command -v python3 || command -v python") {
-		t.Fatalf("relay command %q does not look up python interpreter", relayCmd)
+	if !strings.Contains(joined, "--host '127.0.0.1' --port 33001") {
+		t.Fatalf("relay command %q does not include target host/port", joined)
 	}
-	if !strings.Contains(relayCmd, "exec \"$py\" -u -c") {
-		t.Fatalf("relay command %q does not execute python relay", relayCmd)
+	if !strings.Contains(joined, "chmod 0755") {
+		t.Fatalf("relay staging command %q does not chmod helper", joined)
 	}
-	if !strings.Contains(relayCmd, "127.0.0.1") || !strings.Contains(relayCmd, "33001") {
-		t.Fatalf("relay command %q does not include target host and port", relayCmd)
-	}
-}
-
-type fakePipeExecutor struct {
-	gotName string
-	gotArgs []string
-}
-
-func (f *fakePipeExecutor) CommandContext(_ context.Context, name string, args ...string) *exec.Cmd {
-	f.gotName = name
-	f.gotArgs = append([]string(nil), args...)
-	return exec.Command("sh", "-c", "cat >/dev/null")
 }
 
 func assertArgs(t *testing.T, got, want []string) {

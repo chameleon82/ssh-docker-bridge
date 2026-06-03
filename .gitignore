@@ -30,3 +30,7 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+/dist
+internal/dockerexec/relay_linux_amd64
+internal/dockerexec/relay_linux_arm64

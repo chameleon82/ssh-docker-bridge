@@ -6,11 +6,16 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -22,6 +27,15 @@ import (
 )
 
 func main() {
+
+	if len(os.Args) > 1 && os.Args[1] == "__relay" {
+		if err := runRelay(os.Args[2:], os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	log := slog.Default()
 	cfg, err := config.FromEnv()
 	if err != nil {
@@ -39,8 +53,9 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
 	runner := dockerexec.Runner{
-		DockerBinary: cfg.DockerBinary,
-		ShellCommand: cfg.ShellCommand,
+		DockerBinary:   cfg.DockerBinary,
+		ShellCommand:   cfg.ShellCommand,
+		CurrentBinPath: currentBinaryPath(),
 	}
 	if cfg.LogDockerCommands {
 		runner.LogCommand = func(name string, args []string) {
@@ -52,6 +67,56 @@ func main() {
 		log.Error("ssh docker library stopped", "error", err)
 		os.Exit(1)
 	}
+}
+
+func runRelay(args []string, stdin io.Reader, stdout io.Writer) error {
+	fs := flag.NewFlagSet("__relay", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	host := fs.String("host", "", "target host")
+	port := fs.Int("port", 0, "target port")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*host) == "" {
+		return errors.New("relay host is required")
+	}
+	if *port <= 0 || *port > 65535 {
+		return errors.New("relay port must be between 1 and 65535")
+	}
+	conn, err := net.Dial("tcp", net.JoinHostPort(*host, strconv.Itoa(*port)))
+	if err != nil {
+		return fmt.Errorf("relay dial %s:%d: %w", *host, *port, err)
+	}
+	defer conn.Close()
+
+	errCh := make(chan error, 2)
+	go func() {
+		_, err := io.Copy(conn, stdin)
+		if tcpConn, ok := conn.(*net.TCPConn); ok {
+			_ = tcpConn.CloseWrite()
+		}
+		errCh <- err
+	}()
+	go func() {
+		_, err := io.Copy(stdout, conn)
+		errCh <- err
+	}()
+
+	var firstErr error
+	for i := 0; i < 2; i++ {
+		if err := <-errCh; err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.EOF) && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func currentBinaryPath() string {
+	path, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	return path
 }
 
 func loadSigner(path string, publicKeyPath string) (gossh.Signer, string, error) {
